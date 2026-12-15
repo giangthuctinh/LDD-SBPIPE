@@ -1,0 +1,30 @@
+# Linux kernel module
+*.o
+*.ko
+*.mod
+*.mod.c
+*.mod.o
+*.order
+*.symvers
+.*.cmd
+.tmp_versions/
+Module.symvers
+modules.order
+
+# User-space executables
+tests/io
+tests/stress
+*.out
+
+# Python
+__pycache__/
+*.pyc
+
+# Build logs
+build.log
+logs/
+
+# Editor temporary files
+*.swp
+*~
+.vscode/
