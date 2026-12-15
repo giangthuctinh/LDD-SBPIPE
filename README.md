@@ -44,7 +44,7 @@ hỗ trợ nhiều tiến trình đọc và ghi dữ liệu đồng thời.
 ## 6. Tiến độ
 
 - [x] Chuẩn bị môi trường phát triển
-- [ ] Hoàn thành Lab 5.3
+- [x] Hoàn thành Lab 5.3
 - [ ] Xây dựng sbpipe driver
 - [ ] Hoàn thiện cơ chế đồng bộ
 - [ ] Kiểm thử chức năng
