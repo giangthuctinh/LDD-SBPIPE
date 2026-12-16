@@ -1,326 +1,292 @@
+// SPDX-License-Identifier: GPL-2.0
+
 #include <linux/module.h>
-#include <linux/kernel.h>
 #include <linux/init.h>
 #include <linux/fs.h>
 #include <linux/cdev.h>
 #include <linux/device.h>
-#include <linux/uaccess.h>
+#include <linux/err.h>
 #include <linux/minmax.h>
-#include <linux/string.h>
+#include <linux/mutex.h>
+#include <linux/slab.h>
+#include <linux/uaccess.h>
 
-#define DRIVER_NAME "sbpipe"
-#define NUM_DEVICES 2
-#define BUFFER_SIZE 128
+#define DRIVER_NAME       "sbpipe"
+#define NUM_DEVICES       2
+#define SBPIPE_ATOMIC_MAX 64U
 
+// dung luong fifo, co the thay doi khi nap module
+static unsigned int capacity = 4096;
+module_param(capacity, uint, 0444);
+MODULE_PARM_DESC(capacity, "FIFO capacity in bytes per device, minimum 64");
+
+// moi thiet bi co bo dem va mutex rieng
 struct sbpipe_device {
     struct cdev cdev;
     dev_t devt;
 
-    unsigned char buffer[BUFFER_SIZE];
-    size_t data_size;
+    unsigned char *buf;
+    size_t cap;     // kich thuoc bo dem
+    size_t head;    // vi tri ghi tiep theo
+    size_t tail;    // vi tri doc tiep theo
+    size_t len;     // so byte dang co trong fifo
+
+    struct mutex lock;
 };
 
 static struct sbpipe_device devices[NUM_DEVICES];
-
 static dev_t first_dev;
-
 static struct class *sbpipe_class;
 
 
-static int sbpipe_open(struct inode *inode,
-                          struct file *filp)
+static int sbpipe_open(struct inode *inode, struct file *filp)
 {
     struct sbpipe_device *dev;
 
-    dev = container_of(inode->i_cdev,
-                       struct sbpipe_device,
-                       cdev);
+    // lay thiet bi tu cdev
+    dev = container_of(inode->i_cdev, struct sbpipe_device, cdev);
 
+    // luu lai de read va write biet dang lam viec voi thiet bi nao
     filp->private_data = dev;
 
-    return 0;
+    // mo thiet bi theo kieu stream, khong cho lseek
+    return stream_open(inode, filp);
 }
 
 
-static int sbpipe_release(struct inode *inode,
-                             struct file *filp)
+static int sbpipe_release(struct inode *inode, struct file *filp)
 {
     filp->private_data = NULL;
-
     return 0;
 }
 
 
-static ssize_t sbpipe_read(struct file *filp,
-                              char __user *buf,
-                              size_t count,
-                              loff_t *ppos)
+static ssize_t sbpipe_read(struct file *filp, char __user *dst,
+                           size_t count, loff_t *ppos)
 {
     struct sbpipe_device *dev = filp->private_data;
-
-    size_t available;
-    size_t not_copied;
-    size_t copied;
+    size_t n;
+    size_t first;
+    ssize_t result;
 
     if (count == 0)
         return 0;
 
-    if (*ppos < 0 || *ppos > (loff_t)BUFFER_SIZE)
-        return -EINVAL;
+    // khoa mutex truoc khi doc fifo
+    if (mutex_lock_interruptible(&dev->lock))
+        return -ERESTARTSYS;
 
-    if (*ppos >= (loff_t)dev->data_size)
-        return 0;
-
-    available = dev->data_size - (size_t)*ppos;
-
-    count = min(count, available);
-
-    not_copied = copy_to_user(buf,
-                              dev->buffer + (size_t)*ppos,
-                              count);
-
-    copied = count - not_copied;
-
-    if (copied == 0)
-        return -EFAULT;
-
-    *ppos += copied;
-
-    return copied;
-}
-
-
-static ssize_t sbpipe_write(struct file *filp,
-                               const char __user *buf,
-                               size_t count,
-                               loff_t *ppos)
-{
-    struct sbpipe_device *dev = filp->private_data;
-
-    unsigned char temp[BUFFER_SIZE];
-
-    size_t available;
-    size_t not_copied;
-    size_t copied;
-
-    if (count == 0)
-        return 0;
-
-    if (*ppos < 0 || *ppos > (loff_t)BUFFER_SIZE)
-        return -EINVAL;
-
-    if (*ppos == (loff_t)BUFFER_SIZE)
-        return -ENOSPC;
-
-    available = BUFFER_SIZE - (size_t)*ppos;
-
-    count = min(count, available);
-
-    not_copied = copy_from_user(temp, buf, count);
-
-    copied = count - not_copied;
-
-    if (copied == 0)
-        return -EFAULT;
-
-    memcpy(dev->buffer + (size_t)*ppos,
-           temp,
-           copied);
-
-    *ppos += copied;
-
-    dev->data_size = max(dev->data_size,
-                         (size_t)*ppos);
-
-    return copied;
-}
-
-
-static loff_t sbpipe_llseek(struct file *filp,
-                               loff_t offset,
-                               int whence)
-{
-    struct sbpipe_device *dev = filp->private_data;
-
-    loff_t base;
-    loff_t new_pos;
-
-    switch (whence) {
-
-    case SEEK_SET:
-        base = 0;
-        break;
-
-    case SEEK_CUR:
-        base = filp->f_pos;
-        break;
-
-    case SEEK_END:
-        base = (loff_t)dev->data_size;
-        break;
-
-    default:
-        return -EINVAL;
+    // fifo rong thi tra ve 0, chua xu ly cho du lieu
+    if (dev->len == 0) {
+        result = 0;
+        goto out_unlock;
     }
 
-    if (offset < -base ||
-        offset > (loff_t)dev->data_size - base)
-        return -EINVAL;
+    // chi doc toi da so byte dang co
+    n = min(count, dev->len);
 
-    new_pos = base + offset;
+    // so byte doc duoc tu tail den cuoi bo dem
+    first = min(n, dev->cap - dev->tail);
 
-    filp->f_pos = new_pos;
+    // copy doan dau sang user space
+    if (copy_to_user(dst, dev->buf + dev->tail, first)) {
+        result = -EFAULT;
+        goto out_unlock;
+    }
 
-    return new_pos;
+    // neu con du lieu can doc thi quay ve dau bo dem
+    if (n > first && copy_to_user(dst + first, dev->buf, n - first)) {
+        result = -EFAULT;
+        goto out_unlock;
+    }
+
+    // cap nhat tail va len sau khi doc thanh cong
+    // dung modulo de tail quay ve dau khi het bo dem
+    dev->tail = (dev->tail + n) % dev->cap;
+    dev->len -= n;
+    result = n;
+
+out_unlock:
+    mutex_unlock(&dev->lock);
+    return result;
 }
 
 
-static const struct file_operations sbpipe_fops = {
+static ssize_t sbpipe_write(struct file *filp, const char __user *src,
+                            size_t count, loff_t *ppos)
+{
+    struct sbpipe_device *dev = filp->private_data;
+    size_t avail;
+    size_t n;
+    size_t first;
+    ssize_t result;
 
+    if (count == 0)
+        return 0;
+
+    // khoa mutex truoc khi ghi vao fifo
+    if (mutex_lock_interruptible(&dev->lock))
+        return -ERESTARTSYS;
+
+    // tinh so byte con trong
+    avail = dev->cap - dev->len;
+
+    // ghi <= 64 byte thi phai ghi het hoac khong ghi gi
+    // fifo day hoac khong du cho thi tra ve -eagain
+    if (avail == 0 || (count <= SBPIPE_ATOMIC_MAX && avail < count)) {
+        result = -EAGAIN;
+        goto out_unlock;
+    }
+
+    // ghi tren 64 byte thi cho phep ghi mot phan
+    n = min(count, avail);
+
+    // so byte ghi duoc tu head den cuoi bo dem
+    first = min(n, dev->cap - dev->head);
+
+    // copy doan dau tu user space vao bo dem
+    if (copy_from_user(dev->buf + dev->head, src, first)) {
+        result = -EFAULT;
+        goto out_unlock;
+    }
+
+    // neu con du lieu can ghi thi quay ve dau bo dem
+    if (n > first && copy_from_user(dev->buf, src + first, n - first)) {
+        result = -EFAULT;
+        goto out_unlock;
+    }
+
+    // cap nhat head va len sau khi ghi thanh cong
+    // dung modulo de head khong vuot khoi bo dem
+    dev->head = (dev->head + n) % dev->cap;
+    dev->len += n;
+    result = n;
+
+out_unlock:
+    mutex_unlock(&dev->lock);
+    return result;
+}
+
+
+// cac ham xu ly cua driver
+static const struct file_operations sbpipe_fops = {
     .owner   = THIS_MODULE,
     .open    = sbpipe_open,
     .release = sbpipe_release,
     .read    = sbpipe_read,
     .write   = sbpipe_write,
-    .llseek  = sbpipe_llseek,
-
 };
 
 
+// giai phong cac thiet bi da dang ky
 static void sbpipe_remove_devices(int count)
 {
-    struct sbpipe_device *dev;
-
     while (count > 0) {
+        struct sbpipe_device *dev = &devices[--count];
 
-        count--;
-
-        dev = &devices[count];
-
-        device_destroy(sbpipe_class,
-                       dev->devt);
-
+        // xoa device node, cdev va giai phong bo dem
+        device_destroy(sbpipe_class, dev->devt);
         cdev_del(&dev->cdev);
+        kvfree(dev->buf);
     }
 }
 
 
 static int __init sbpipe_init(void)
 {
+    struct sbpipe_device *dev;
+    struct device *node;
     int ret;
     int i;
 
-    struct sbpipe_device *dev;
-    struct device *node;
-
-    ret = alloc_chrdev_region(&first_dev,
-                              0,
-                              NUM_DEVICES,
-                              DRIVER_NAME);
-
-    if (ret < 0) {
-        pr_err("sbpipe: failed to allocate device numbers\n");
-        return ret;
+    // bo dem phai co it nhat 64 byte
+    if (capacity < SBPIPE_ATOMIC_MAX) {
+        pr_err("sbpipe: capacity must be at least %u bytes\n",
+               SBPIPE_ATOMIC_MAX);
+        return -EINVAL;
     }
 
+    // cap phat major va 2 minor
+    ret = alloc_chrdev_region(&first_dev, 0, NUM_DEVICES, DRIVER_NAME);
+    if (ret)
+        return ret;
+
+    // tao class cho cac thiet bi
     sbpipe_class = class_create(DRIVER_NAME);
-
     if (IS_ERR(sbpipe_class)) {
-
         ret = PTR_ERR(sbpipe_class);
-
-        pr_err("sbpipe: failed to create class\n");
-
         goto err_unregister;
     }
 
+    // khoi tao tung thiet bi
     for (i = 0; i < NUM_DEVICES; i++) {
-
         dev = &devices[i];
 
-        dev->devt = MKDEV(MAJOR(first_dev),
-                          MINOR(first_dev) + i);
+        // cung major nhung khac minor
+        dev->devt = MKDEV(MAJOR(first_dev), MINOR(first_dev) + i);
 
-        memset(dev->buffer, 0, BUFFER_SIZE);
+        // khoi tao fifo rong va mutex rieng
+        dev->cap = capacity;
+        dev->head = 0;
+        dev->tail = 0;
+        dev->len = 0;
+        mutex_init(&dev->lock);
 
-        dev->data_size = 0;
+        // cap phat bo dem rieng cho moi thiet bi
+        dev->buf = kvmalloc(dev->cap, GFP_KERNEL);
+        if (!dev->buf) {
+            ret = -ENOMEM;
+            goto err_devices;
+        }
 
-        cdev_init(&dev->cdev,
-                  &sbpipe_fops);
-
+        // gan cac ham xu ly cho cdev
+        cdev_init(&dev->cdev, &sbpipe_fops);
         dev->cdev.owner = THIS_MODULE;
 
-        ret = cdev_add(&dev->cdev,
-                       dev->devt,
-                       1);
+        // dang ky cdev
+        ret = cdev_add(&dev->cdev, dev->devt, 1);
+        if (ret)
+            goto err_free_buf;
 
-        if (ret < 0) {
-
-            pr_err("sbpipe: cdev_add failed for device %d\n",
-                   i);
-
-            goto err_devices;
-        }
-
-        node = device_create(sbpipe_class,
-                             NULL,
-                             dev->devt,
-                             NULL,
-                             DRIVER_NAME "%d",
-                             i);
-
+        // tao /dev/sbpipe0 va /dev/sbpipe1
+        node = device_create(sbpipe_class, NULL, dev->devt, NULL,
+                             DRIVER_NAME "%d", i);
         if (IS_ERR(node)) {
-
             ret = PTR_ERR(node);
-
-            pr_err("sbpipe: device_create failed for device %d\n",
-                   i);
-
-            cdev_del(&dev->cdev);
-
-            goto err_devices;
+            goto err_del_cdev;
         }
 
-        pr_info("sbpipe: registered sbpipe%d "
-                "(major=%u, minor=%u)\n",
-                i,
-                MAJOR(dev->devt),
-                MINOR(dev->devt));
+        pr_info("sbpipe: registered sbpipe%d (major=%u, minor=%u, capacity=%zu)\n",
+                i, MAJOR(dev->devt), MINOR(dev->devt), dev->cap);
     }
 
     pr_info("sbpipe: module loaded successfully\n");
-
-    pr_info("sbpipe: number of devices = %d\n",
-            NUM_DEVICES);
-
-    pr_info("sbpipe: buffer size = %d bytes\n",
-            BUFFER_SIZE);
-
     return 0;
 
+// neu loi thi giai phong theo thu tu nguoc lai
+err_del_cdev:
+    cdev_del(&dev->cdev);
+
+err_free_buf:
+    kvfree(dev->buf);
+
 err_devices:
-
+    // xoa cac thiet bi da tao truoc do
     sbpipe_remove_devices(i);
-
     class_destroy(sbpipe_class);
 
 err_unregister:
-
-    unregister_chrdev_region(first_dev,
-                             NUM_DEVICES);
-
+    unregister_chrdev_region(first_dev, NUM_DEVICES);
     return ret;
 }
 
 
 static void __exit sbpipe_exit(void)
 {
+    // giai phong tai nguyen khi go module
     sbpipe_remove_devices(NUM_DEVICES);
-
     class_destroy(sbpipe_class);
-
-    unregister_chrdev_region(first_dev,
-                             NUM_DEVICES);
+    unregister_chrdev_region(first_dev, NUM_DEVICES);
 
     pr_info("sbpipe: module unloaded successfully\n");
 }
@@ -330,5 +296,5 @@ module_init(sbpipe_init);
 module_exit(sbpipe_exit);
 
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("Lab 5.3 - Two independent character devices");
-MODULE_VERSION("1.0");
+MODULE_DESCRIPTION("Two independent byte-stream FIFO character devices");
+MODULE_VERSION("0.6");
