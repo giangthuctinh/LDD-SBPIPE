@@ -25,6 +25,7 @@ struct sbpipe_device {
 	dev_t devt;
 
 	unsigned char *buf;
+	unsigned char *stage;
 	size_t cap;
 	size_t head;
 	size_t tail;
@@ -161,14 +162,19 @@ static ssize_t sbpipe_write(struct file *filp, const char __user *src,
 			return ret;
 	}
 
-	n = min(count, dev->cap - dev->len);
-	first = min(n, dev->cap - dev->head);
+		n = min(count, dev->cap - dev->len);
 
-	if (copy_from_user(dev->buf + dev->head, src, first) ||
-	    (n > first && copy_from_user(dev->buf, src + first, n - first))) {
+	// chep vao vung tam truoc khi sua fifo
+	if (copy_from_user(dev->stage, src, n)) {
 		mutex_unlock(&dev->lock);
 		return -EFAULT;
 	}
+
+	first = min(n, dev->cap - dev->head);
+	memcpy(dev->buf + dev->head, dev->stage, first);
+
+	if (n > first)
+		memcpy(dev->buf, dev->stage + first, n - first);
 
 	dev->head = (dev->head + n) % dev->cap;
 	WRITE_ONCE(dev->len, dev->len + n);
@@ -222,6 +228,7 @@ static void sbpipe_remove_devices(int count)
 
 		device_destroy(sbpipe_class, dev->devt);
 		cdev_del(&dev->cdev);
+		kvfree(dev->stage);
 		kvfree(dev->buf);
 	}
 }
@@ -263,13 +270,19 @@ static int __init sbpipe_init(void)
 			ret = -ENOMEM;
 			goto err_devices;
 		}
+		// cap phat bo dem tam cho duong ghi
+		dev->stage = kvmalloc(dev->cap, GFP_KERNEL);
+		if (!dev->stage) {
+			ret = -ENOMEM;
+			goto err_free_buf;
+		}
 
 		cdev_init(&dev->cdev, &sbpipe_fops);
 		dev->cdev.owner = THIS_MODULE;
 
 		ret = cdev_add(&dev->cdev, dev->devt, 1);
 		if (ret)
-			goto err_free_buf;
+			goto err_free_stage;
 
 		node = device_create(sbpipe_class, NULL, dev->devt, NULL,
 				     DRIVER_NAME "%d", i);
@@ -285,6 +298,8 @@ static int __init sbpipe_init(void)
 
 err_del_cdev:
 	cdev_del(&dev->cdev);
+err_free_stage:
+	kvfree(dev->stage);
 err_free_buf:
 	kvfree(dev->buf);
 err_devices:
@@ -308,4 +323,4 @@ module_exit(sbpipe_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Two independent blocking FIFO character devices");
-MODULE_VERSION("0.8");
+MODULE_VERSION("0.9");
