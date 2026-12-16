@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-
+#include <linux/poll.h>
 #include <linux/module.h>
 #include <linux/init.h>
 #include <linux/fs.h>
@@ -177,13 +177,42 @@ static ssize_t sbpipe_write(struct file *filp, const char __user *src,
 	wake_up_interruptible(&dev->read_q);
 	return n;
 }
+static __poll_t sbpipe_poll(struct file *filp, poll_table *wait)
+{
+	struct sbpipe_device *dev = filp->private_data;
+	__poll_t mask = 0;
 
+	// dang ky hang doi truoc khi kiem tra trang thai fifo
+	if (filp->f_mode & FMODE_READ)
+		poll_wait(filp, &dev->read_q, wait);
+
+	if (filp->f_mode & FMODE_WRITE)
+		poll_wait(filp, &dev->write_q, wait);
+
+	mutex_lock(&dev->lock);
+
+	if (filp->f_mode & FMODE_READ) {
+		if (dev->len > 0)
+			mask |= EPOLLIN | EPOLLRDNORM;
+
+		// bao het writer ke ca khi fifo van con du lieu
+		if (dev->num_writers == 0)
+			mask |= EPOLLHUP;
+	}
+
+	if ((filp->f_mode & FMODE_WRITE) && dev->len < dev->cap)
+		mask |= EPOLLOUT | EPOLLWRNORM;
+
+	mutex_unlock(&dev->lock);
+	return mask;
+}
 static const struct file_operations sbpipe_fops = {
 	.owner   = THIS_MODULE,
 	.open    = sbpipe_open,
 	.release = sbpipe_release,
 	.read    = sbpipe_read,
 	.write   = sbpipe_write,
+	.poll    = sbpipe_poll,
 };
 
 static void sbpipe_remove_devices(int count)
@@ -279,4 +308,4 @@ module_exit(sbpipe_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Two independent blocking FIFO character devices");
-MODULE_VERSION("0.7");
+MODULE_VERSION("0.8");
