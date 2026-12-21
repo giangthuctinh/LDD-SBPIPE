@@ -1,6 +1,30 @@
-##1. Biên dịch driver
+# SBPIPE - Linux Character Device Driver
 
-Chạy tại thư mục gốc của repository.
+## 1. Giới thiệu
+
+SBPIPE là character device driver được phát triển từ
+simplebuf Lab 5.3, hỗ trợ nhiều tiến trình đọc và ghi
+đồng thời theo mô hình MPMC.
+
+Driver cung cấp hai thiết bị FIFO độc lập:
+
+- `/dev/sbpipe0`
+- `/dev/sbpipe1`
+
+Mỗi thiết bị có bộ đệm vòng, mutex và hai wait queue riêng.
+
+## 2. Môi trường
+
+- Ubuntu trên VMware Workstation
+- Linux kernel 7.0.0-48-generic
+- Kiến trúc x86-64
+- CPU 4 vCPU
+- RAM 4 GB
+- GCC 15.2.0
+- GNU Make 4.4.1
+
+
+## 3. Biên dịch driver
 
 ```bash
 make clean
@@ -9,25 +33,36 @@ make
 
 Sau khi biên dịch thành công, file `sbpipe.ko` được tạo ra.
 
-##2. Nạp và gỡ module
+Kiểm tra thông tin module:
 
-### Nạp module
+```bash
+modinfo ./sbpipe.ko
+```
+
+## 4. Nạp và gỡ module
+
+### 4.1. Nạp module
 
 ```bash
 sudo insmod ./sbpipe.ko capacity=4096
 ```
 
-'capacity`la  dung lượng FIFO của mỗi thiết bị,  mặc định là 4096 byte, tối thiểu 64 byte.
+Tham số `capacity` quy định dung lượng FIFO của mỗi thiết bị.
 
-### Kiểm tra thiết bị
+- Giá trị mặc định là 4096 byte.
+- Giá trị tối thiểu là 64 byte.
+
+### 4.2. Kiểm tra thiết bị
 
 ```bash
 lsmod | grep sbpipe
 ls -l /dev/sbpipe*
+ls /sys/class/sbpipe/
 cat /sys/module/sbpipe/parameters/capacity
+grep sbpipe /proc/devices
 ```
 
-### Kiểm tra đọc ghi
+### 4.3. Kiểm tra đọc ghi cơ bản
 
 ```bash
 printf 'HELLO' | sudo tee /dev/sbpipe0 > /dev/null
@@ -35,6 +70,7 @@ printf 'WORLD' | sudo tee /dev/sbpipe1 > /dev/null
 
 sudo cat /dev/sbpipe0
 echo
+
 sudo cat /dev/sbpipe1
 echo
 ```
@@ -46,13 +82,13 @@ HELLO
 WORLD
 ```
 
-### Gỡ module
+### 4.4. Gỡ module
 
 ```bash
 sudo rmmod sbpipe
 ```
 
-##3. Chạy kiểm thử tự động
+## 5. Chạy bộ kiểm thử tự động
 
 Đảm bảo module sbpipe chưa được nạp trước khi chạy.
 
@@ -60,78 +96,85 @@ sudo rmmod sbpipe
 sudo bash ./run_tests.sh
 ```
 
-Script tự động biên dịch driver và chương trình kiểm thử,
-nạp module, chạy các bài test, gỡ module, kiểm tra kernel log.
+Script tự động biên dịch driver, biên dịch các chương trình
+kiểm thử, nạp, gỡ module, thực hiện mutation testing
+và kiểm tra kernel log.
 
-| Nhóm kiểm thử | Nội dung |
+| File | Nội dung kiểm thử |
 |---|---|
-| Lifecycle | Kiểm tra capacity, nạp và gỡ module |
-| Wakeup | Đánh thức reader đang chờ |
-| Functional | FIFO, poll, EFAULT, EOF, ESPIPE |
-| Blocking | Blocking I/O và atomic write |
-| Signal | Ngắt thao tác đọc ghi bằng signal |
-| Stress | 4 writer và 4 reader trong 120 giây |
-| Cleanup | Kiểm tra giải phóng tài nguyên |
-| Kernel log | Kiểm tra BUG, Oops và WARNING |
+| `tests/test-lifecycle.sh` | Capacity, nạp và gỡ module, module đang sử dụng |
+| `tests/test-functional.c` | FIFO, hai thiết bị độc lập, ESPIPE, EAGAIN, EFAULT, poll và EOF |
+| `tests/test-wakeup.c` | Đánh thức reader đang chờ |
+| `tests/test-blocking.c` | Blocking I/O, atomic write và nhiều writer |
+| `tests/test-signal.c` | Ngắt blocking read/write bằng signal |
+| `tests/stress.c` | Kiểm thử đồng thời 4 writer và 4 reader |
+| `mutant/hold-mutex.patch` | Tạo lỗi đồng bộ phục vụ mutation testing |
 
-Stress test sử dụng bản ghi 64 byte để kiểm tra dữ liệu
-bị mất, trùng lặp, sai nội dung.
+### 5.1. Stress testing
 
-Khi tất cả bài kiểm thử thành công, script trả về mã thoát
-0 và hiển thị:
+Stress test chạy trong 120 giây với 4 writer và 4 reader.
 
-```text
-ALL TESTS PASSED
-```
+Mỗi bản ghi có kích thước 64 byte, gồm writer ID,
+sequence number và payload.
 
-Kết quả từng lần chạy được lưu trong thư mục `logs/run-*`.
+Chương trình kiểm tra dữ liệu bị mất, trùng lặp
+hoặc sai nội dung.
 
-## 6. Mutation testing
+### 5.2. Mutation testing
 
-File `mutant/hold-mutex.patch` tạo lỗi cố ý giữ mutex
-khi reader ngủ chờ dữ liệu.
+Script tạo phiên bản driver có lỗi trong thư mục tạm
+bằng cách `mutant/hold-mutex.patch`.
 
-### Kiểm tra driver chính
+Phiên bản mutant cố tình giữ mutex khi reader ngủ
+chờ dữ liệu khiến writer không thể ghi dữ liệu
+trong thời gian chờ.
 
-```bash
-make
-sudo insmod ./sbpipe.ko capacity=127
-sudo timeout 10s python3 tests/test-wakeup.py
-sudo rmmod sbpipe
-```
-
-Kết quả mong đợi:
+Kết quả mong đợi trên driver chính:
 
 ```text
 PASS: reader received XYZ
 ```
 
-### Kiểm tra driver có lỗi
-
-Tạo thư mục làm việc riêng để giữ nguyên mã nguồn chính.
-Thư mục `../sbpipe-mutant-demo` phải chưa tồn tại.
-
-```bash
-git worktree add --detach ../sbpipe-mutant-demo HEAD
-cd ../sbpipe-mutant-demo
-
-git apply mutant/hold-mutex.patch
-make clean
-make
-
-sudo insmod ./sbpipe.ko capacity=127
-sudo timeout 10s python3 tests/test-wakeup.py
-sudo dmesg | grep sbpipe | tail -10
-sudo rmmod sbpipe
-
-cd -
-```
-
-Kết quả mong đợi:
+Kết quả mong đợi trên phiên bản mutant:
 
 ```text
 FAIL: reader timed out while waiting for XYZ
 ```
 
-Kết quả FAIL trên phiên bản mutant cho thấy bộ kiểm thử
-phát hiện được lỗi đồng bộ đã đưa vào driver.
+Script xác nhận nguyên nhân thất bại thông qua mã thoát,
+thông báo kiểm thử, kernel log.
+
+### 5.3. Kết quả kiểm thử
+
+Khi toàn bộ kiểm thử thành công script hiển thị:
+
+```text
+ALL TESTS PASSED
+```
+
+Kiểm tra mã thoát ngay sau khi chạy script:
+
+```bash
+echo $?
+```
+
+- `0` - Tất cả kiểm thử thành công.
+- Khác `0` - Có lỗi trong quá trình thực hiện.
+
+Mỗi lần chạy tạo một thư mục log riêng trong `logs/run-*`,
+bao gồm kết quả biên dịch, kết quả từng bài kiểm thử,
+mutation testing và dmesg.
+
+## 6. Dọn dẹp
+
+Gỡ module nếu đang được nạp:
+
+```bash
+sudo rmmod sbpipe
+```
+
+Xóa các file sinh ra khi biên dịch kernel module:
+
+```bash
+make clean
+```
