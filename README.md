@@ -41,13 +41,21 @@ hỗ trợ nhiều tiến trình đọc và ghi dữ liệu đồng thời.
 - mutant/   : Mutation testing
 - docs/     : Project documentation
 
-## 6. Tiến độ
 
-- [x] Chuẩn bị môi trường phát triển
-- [x] Hoàn thành Lab 5.3
-- [ ] Xây dựng sbpipe driver
-- [ ] Hoàn thiện cơ chế đồng bộ
-- [ ] Kiểm thử chức năng
-- [ ] Stress testing
-- [ ] Mutation testing
-- [ ] Hoàn thiện báo cáo
+## 6. Chạy bộ kiểm thử
+
+Cần GCC, Make, Python 3 và kernel headers khớp với `uname -r`.
+Chạy từ thư mục gốc của repository trên Ubuntu VMware.
+
+```bash
+sudo bash ./run_tests.sh
+```
+
+- Wakeup kiểm tra reader đang chờ có nhận được `XYZ` khi writer ghi.
+- Functional kiểm tra FIFO quay vòng, hai thiết bị độc lập, `ESPIPE`,
+  `O_NONBLOCK`, `poll()`, `EFAULT` và EOF.
+- Stress chạy 4 writer và 4 reader trong 120 giây, kiểm tra bản ghi
+  bị mất, trùng hoặc sai nội dung.
+
+Mỗi lượt chạy lưu log build và kết quả test vào một thư mục `logs/run-*`.
+Mutation test chạy riêng trên bản thử và lưu log đối chứng riêng.

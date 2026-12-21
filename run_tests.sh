@@ -34,10 +34,11 @@ gcc -std=c11 -O2 -Wall -Wextra -Werror -pthread \
 
 insmod ./sbpipe.ko capacity=127
 timeout 10s python3 tests/test-wakeup.py 2>&1 | tee "$log_dir/wakeup.log"
+timeout 10s python3 -u tests/test-functional.py 2>&1 | tee "$log_dir/functional.log"
 rmmod sbpipe
 
 insmod ./sbpipe.ko capacity=4096
 timeout 155s ./tests/stress 120 2>&1 | tee "$log_dir/stress.log"
 rmmod sbpipe
 
-echo "PASS: wakeup va stress 120 giay"
+echo "PASS: wakeup, functional va stress 120 giay"
