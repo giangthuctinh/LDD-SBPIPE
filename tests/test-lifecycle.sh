@@ -96,5 +96,64 @@ rmmod sbpipe
 udevadm settle
 
 check_removed
+# kiem tra go module khi thiet bi dang duoc mo
+insmod ./sbpipe.ko capacity=127
+
+udevadm settle
+
+exec 3<>/dev/sbpipe0
+exec 4<>/dev/sbpipe1
+
+echo "Dang mo hai thiet bi"
+
+lsmod | grep '^sbpipe '
+
+if output=$(LC_ALL=C rmmod sbpipe 2>&1); then
+    echo "FAIL: go duoc module khi thiet bi dang mo"
+    exit 1
+fi
+
+echo "$output"
+
+if [[ "$output" != *"in use"* &&
+      "$output" != *"busy"* ]]; then
+    echo "FAIL: rmmod that bai do nguyen nhan khac"
+    exit 1
+fi
+
+[[ -d /sys/module/sbpipe ]]
+
+echo "PASS: khong the go module khi hai thiet bi dang mo"
+
+# dong thiet bi thu nhat
+exec 3>&-
+
+if output=$(LC_ALL=C rmmod sbpipe 2>&1); then
+    echo "FAIL: go duoc module khi van con thiet bi dang mo"
+    exit 1
+fi
+
+echo "$output"
+
+if [[ "$output" != *"in use"* &&
+      "$output" != *"busy"* ]]; then
+    echo "FAIL: rmmod that bai do nguyen nhan khac"
+    exit 1
+fi
+
+[[ -d /sys/module/sbpipe ]]
+
+echo "PASS: khong the go module khi con mot thiet bi dang mo"
+
+# dong thiet bi cuoi cung
+exec 4>&-
+
+rmmod sbpipe
+
+udevadm settle
+
+check_removed
+
+echo "PASS: go module thanh cong sau khi dong het thiet bi"
 
 echo "PASS: tat ca lifecycle test"
